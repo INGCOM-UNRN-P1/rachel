@@ -13,20 +13,119 @@ from rachel.core.masking import enmascarar_no_codigo
 from rachel.core.models import CasoSwitch, EstructuraControl, ReporteEstructuras
 
 
+def _nombre_fn_ast(sw_node) -> str:
+    actual = sw_node.parent
+    while actual is not None:
+        if actual.type == "function_definition":
+            decl = actual.child_by_field_name("declarator")
+            while decl is not None:
+                if decl.type == "identifier":
+                    return (decl.text or b"").decode("utf-8", errors="replace")
+                decl = decl.child_by_field_name("declarator")
+        actual = actual.parent
+    return "main"
+
+
+def _extraer_switches_ast(contenido_original: str) -> Optional[List[EstructuraControl]]:
+    try:
+        from yutani.ts_queries import ejecutar_consulta, parsear_c, texto_nodo
+    except ImportError:
+        return None
+
+    raiz = parsear_c(contenido_original, filtrar_if0=True)
+    matches = ejecutar_consulta(raiz, "(switch_statement) @sw")
+    estructuras: List[EstructuraControl] = []
+    vistos: set[tuple[int, int]] = set()
+
+    for match in matches:
+        for sw in match.get("sw", []):
+            clave = (sw.start_byte, sw.end_byte)
+            if clave in vistos:
+                continue
+            vistos.add(clave)
+
+            cond_node = sw.child_by_field_name("condition")
+            body_node = sw.child_by_field_name("body")
+            cond_txt = texto_nodo(cond_node).strip()
+            if cond_txt.startswith("(") and cond_txt.endswith(")"):
+                cond_txt = cond_txt[1:-1].strip()
+
+            line_start = sw.start_point.row + 1
+            line_end = sw.end_point.row + 1
+            cuerpo_original = texto_nodo(sw)
+
+            casos: List[CasoSwitch] = []
+            valores_numericos: List[int] = []
+            if body_node is not None:
+                for hijo in body_node.children:
+                    if hijo.type != "case_statement":
+                        continue
+                    val_node = hijo.child_by_field_name("value")
+                    es_def = val_node is None
+                    etiqueta = "default" if es_def else texto_nodo(val_node).strip()
+                    casos.append(CasoSwitch(
+                        etiqueta=etiqueta,
+                        linea=hijo.start_point.row + 1,
+                        es_default=es_def,
+                    ))
+                    if not es_def:
+                        try:
+                            valores_numericos.append(int(etiqueta, 0))
+                        except Exception:
+                            pass
+
+            densidad = 1.0
+            if len(valores_numericos) >= 2:
+                rango = max(valores_numericos) - min(valores_numericos) + 1
+                densidad = len(valores_numericos) / rango if rango > 0 else 1.0
+
+            if len(casos) >= 4 and densidad >= 0.5:
+                estrategia = "jump_table"
+                explicacion = (
+                    f"El switch posee {len(casos)} casos con alta densidad ({densidad:.2f}). "
+                    "GCC genera típicamente una Tabla de Saltos (Jump Table) en .rodata con costo O(1)."
+                )
+            elif len(casos) >= 5:
+                estrategia = "binary_tree_cmp"
+                explicacion = (
+                    f"El switch posee casos dispersos (densidad {densidad:.2f}). "
+                    "GCC genera un Árbol Binario de Comparaciones sucesivas con costo O(log N)."
+                )
+            else:
+                estrategia = "sequential_cmp"
+                explicacion = (
+                    f"El switch posee pocos casos ({len(casos)}). "
+                    "GCC genera comparaciones secuenciales directas con costo O(N)."
+                )
+
+            estructuras.append(EstructuraControl(
+                tipo="switch",
+                funcion=_nombre_fn_ast(sw),
+                linea_inicio=line_start,
+                linea_fin=line_end,
+                codigo_fuente=cuerpo_original,
+                casos=casos,
+                estrategia_compilacion=estrategia,
+                densidad_casos=densidad,
+                diagrama_mermaid=_generar_mermaid_switch(casos, cond_txt),
+                explicacion_pedagogica=explicacion,
+            ))
+
+    estructuras.sort(key=lambda e: e.linea_inicio)
+    return estructuras
+
+
 def extraer_switches_c(
     contenido: str,
     ruta_archivo: Path,
     contenido_original: Optional[str] = None,
 ) -> List[EstructuraControl]:
-    """Extrae bloques switch definidos en el código C.
-
-    `contenido` viene enmascarado (comentarios, literales y `#if 0` en blanco)
-    para que la detección no vea código donde no lo hay. `contenido_original`
-    conserva el fuente tal cual para lo que se le muestra al estudiante; como
-    el enmascarado preserva los offsets, ambos se indexan igual.
-    """
+    """Extrae bloques switch definidos en el código C mediante AST Tree-sitter o fallback regex."""
     if contenido_original is None:
         contenido_original = contenido
+    ast_res = _extraer_switches_ast(contenido_original)
+    if ast_res is not None:
+        return ast_res
     patron_switch = re.compile(r"^\s*switch\s*\(([^)]+)\)\s*\{", re.MULTILINE)
     estructuras = []
 
